@@ -1,4 +1,5 @@
-export type ErrorDetails = { field: string } | null;
+export type PasswordRejection = "same_password" | "weak_password";
+export type ErrorDetails = { field: string; reason?: PasswordRejection } | null;
 
 export type ErrorEnvelope = {
   error: {

@@ -363,6 +363,42 @@ test("authoritative invalid recovery response removes the save form and leaves a
   assert.equal(navigations.length, 0);
 });
 
+// ARIA_RESET_RETRY_v1: a rejected new password keeps the reset form so the user can try another one.
+async function rejectedReset(details: Record<string, unknown>) {
+  context.link = "recovery";
+  reply = { status: 400, body: { error: { code: "VALIDATION", message: "synthetic-private-provider-error", details } } };
+  await screen("reset-password");
+  await input("password", "rejected-fixture"); await input("confirm", "rejected-fixture"); await submit();
+  assert.equal(posts("/api/auth/reset-password").length, 1);
+  assert.ok(calls.filter(c => c.path === "/api/auth/context").length >= 2, "the client re-reads the recovery context");
+  assert.ok(document.querySelector("form"), "the reset form stays");
+  assert.equal(focused(), "password");
+  assert.equal(value("password").getAttribute("aria-invalid"), "true");
+  assert.equal(value("password").value, "rejected-fixture"); assert.equal(value("confirm").value, "rejected-fixture");
+  assert.doesNotMatch(text(), /can’t be used/);
+  assert.equal(navigations.length, 0);
+  return normalize(document.getElementById("password-error")?.textContent);
+}
+
+test("same_password keeps the reset form, names the reason on the password field, and the retry succeeds", async () => {
+  assert.equal(await rejectedReset({ field: "password", reason: "same_password" }), "Use a password that is different from your current one.");
+  reply = { status: 200, body: { status: "password_updated", next: "/login?notice=password_updated" } };
+  await input("password", "another-fixture-password"); await input("confirm", "another-fixture-password"); await submit();
+  assert.equal(posts("/api/auth/reset-password").length, 2);
+  assert.deepEqual(JSON.parse(String(posts("/api/auth/reset-password")[1]?.init?.body)), { password: "another-fixture-password" });
+  assert.deepEqual(navigations, ["/login?notice=password_updated"]);
+});
+
+test("weak_password keeps the reset form and asks for a stronger password", async () => {
+  assert.equal(await rejectedReset({ field: "password", reason: "weak_password" }), "That password is too weak. Try a longer one with letters, numbers and symbols.");
+});
+
+for (const [label, details] of [["no reason", { field: "password" }], ["an unknown reason", { field: "password", reason: "pwned" }]] as const) {
+  test(`a rejected reset password with ${label} shows the general password copy`, async () => {
+    assert.equal(await rejectedReset(details), "That password was not accepted. Try a different one.");
+  });
+}
+
 test("confirmation candidate never verifies on mount and requires an explicit button", async () => {
   context.link = "confirmation";
   await screen("confirm-email"); assert.equal(posts().length, 0);

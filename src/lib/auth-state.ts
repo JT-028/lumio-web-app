@@ -7,13 +7,15 @@ import { parseFirstName } from "@/domain/name";
 import { sessionEmail } from "@/domain/email-key";
 import type { NextPath, Onboarding } from "@/domain/auth-contract";
 
-export const STATE = { intent: "lumio_intent", oauth: "lumio_oauth", link: "lumio_link", marker: "lumio_auth_v1" } as const;
+export const STATE = { intent: "lumio_intent", oauth: "lumio_oauth", link: "lumio_link", recovery: "lumio_recovery", marker: "lumio_auth_v1" } as const;
 export type Intent = { continuation?: NextPath; email?: string; user_id?: string; onboarding?: Onboarding };
 export type Link = { purpose: "signup" | "recovery"; token_hash: string };
 export type OAuth = { nonce: string };
-type Payloads = { intent: Intent; link: Link; oauth: OAuth; marker: { migrated: true } };
+// Refresh token of a verified recovery session whose password update was rejected; never an sb-* session.
+export type Recovery = { user_id: string; email: string; refresh_token: string };
+type Payloads = { intent: Intent; link: Link; oauth: OAuth; recovery: Recovery; marker: { migrated: true } };
 type Kind = keyof Payloads;
-export const TTL = { intent: 3600, oauth: 600, link: 600, marker: 604800 };
+export const TTL = { intent: 3600, oauth: 600, link: 600, recovery: 600, marker: 604800 };
 const hashPattern = /^[A-Za-z0-9_-]{20,256}$/;
 export const validLinkHash = (value: unknown): value is string => typeof value === "string" && hashPattern.test(value);
 function key(kind: Kind) {
@@ -26,6 +28,10 @@ function valid(kind: Kind, data: unknown): boolean {
   if (kind === "marker") return only(["migrated"]) && row.migrated === true;
   if (kind === "oauth") return only(["nonce"]) && typeof row.nonce === "string" && /^[A-Za-z0-9_-]{43}$/.test(row.nonce);
   if (kind === "link") return only(["purpose", "token_hash"]) && (row.purpose === "signup" || row.purpose === "recovery") && validLinkHash(row.token_hash);
+  if (kind === "recovery") return only(["user_id", "email", "refresh_token"])
+    && typeof row.user_id === "string" && /^[0-9a-f-]{36}$/i.test(row.user_id)
+    && typeof row.email === "string" && row.email.length <= 254 && sessionEmail(row.email) === row.email
+    && typeof row.refresh_token === "string" && /^[A-Za-z0-9_-]{8,512}$/.test(row.refresh_token);
   if (!only(["continuation", "email", "user_id", "onboarding"])) return false;
   if (row.continuation !== undefined && !parseContinuation(row.continuation)) return false;
   if (row.email !== undefined && (typeof row.email !== "string" || row.email.length > 254 || sessionEmail(row.email) !== row.email)) return false;

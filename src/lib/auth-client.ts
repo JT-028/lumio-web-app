@@ -3,7 +3,7 @@
 import type { AuthContext, NextPath } from "@/domain/auth-contract";
 
 export class AuthFailure extends Error {
-  constructor(public code: string, public field: string | null = null, public retryAfter = 60, public status = 0) { super(code); }
+  constructor(public code: string, public field: string | null = null, public retryAfter = 60, public status = 0, public reason: "same_password" | "weak_password" | null = null) { super(code); }
 }
 
 export function isNextPath(value: unknown): value is NextPath {
@@ -18,7 +18,11 @@ export function authMessage(error: unknown): string {
     case "RATE_LIMITED": return "Too many attempts. Please wait before trying again.";
     case "AUTH_UNAVAILABLE": case "PROVIDER_UNAVAILABLE": return "Sign-in isn’t available right now. Try again or use email.";
     case "LINK_INVALID": case "LINK_EXPIRED": return "This link can’t be used. Request a new email.";
-    case "VALIDATION": return error.field === "password" ? "That password was not accepted. Try a different one." : "Check the highlighted field and try again.";
+    case "VALIDATION":
+      if (error.field !== "password") return "Check the highlighted field and try again.";
+      if (error.reason === "same_password") return "Use a password that is different from your current one.";
+      if (error.reason === "weak_password") return "That password is too weak. Try a longer one with letters, numbers and symbols.";
+      return "That password was not accepted. Try a different one.";
     default: return "We couldn’t finish. Try again.";
   }
 }
@@ -45,9 +49,10 @@ async function bodyOf(response: Response): Promise<Record<string, unknown>> {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new AuthFailure("INTERNAL");
   const row = body as Record<string, unknown>;
   if (!response.ok) {
-    const error = row.error as { code?: unknown; details?: { field?: unknown } } | undefined;
+    const error = row.error as { code?: unknown; details?: { field?: unknown; reason?: unknown } } | undefined;
     const seconds = Number(response.headers.get("Retry-After"));
-    throw new AuthFailure(typeof error?.code === "string" ? error.code : "INTERNAL", typeof error?.details?.field === "string" ? error.details.field : null, Number.isFinite(seconds) && seconds > 0 ? Math.min(3600, Math.ceil(seconds)) : 60, response.status);
+    const reason = error?.details?.reason === "same_password" || error?.details?.reason === "weak_password" ? error.details.reason : null;
+    throw new AuthFailure(typeof error?.code === "string" ? error.code : "INTERNAL", typeof error?.details?.field === "string" ? error.details.field : null, Number.isFinite(seconds) && seconds > 0 ? Math.min(3600, Math.ceil(seconds)) : 60, response.status, reason);
   }
   return row;
 }

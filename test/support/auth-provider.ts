@@ -19,12 +19,15 @@ export const provider = {
   error: null as { code: string; message: string; status?: number } | null,
   throws: false,
   signOutThrows: false,
-  updateError: false,
+  // SDK `result.error` returned by the isolated updateUser; null means the update succeeds.
+  updateError: null as { code: string; message: string; status?: number } | null,
   verifyError: null as { code: string; message: string; status?: number } | null,
   calls: [] as { name: string; args: unknown; isolated: boolean }[],
   usedProofs: new Set<string>(),
   clientOptions: [] as Record<string, unknown>[],
   rotations: [] as Cookie[][],
+  // Refresh tokens the provider still accepts. Each refresh consumes one; global sign-out revokes them all.
+  liveRefresh: new Set<string>(),
   // SDK `result.error` shape for getUser: status 0 is a network failure, a missing status is AuthUnknownError.
   readError: null as { code?: string; status?: number; name?: string } | null,
 };
@@ -34,10 +37,15 @@ type Options = { cookieOptions?: Record<string, unknown>; cookies?: {
   getAll(): { name: string; value: string }[]; setAll(values: Cookie[], headers?: Record<string, string>): void;
 }; auth?: Record<string, unknown> };
 
+let serial = 0;
 function client(options: Options, isolated: boolean) {
   let local: User | null = null;
-  const session = () => ({ access_token: credential, refresh_token: refreshCredential,
-    expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, token_type: "bearer", user: provider.user });
+  const session = () => {
+    const refresh_token = `${refreshCredential}-${++serial}`;
+    provider.liveRefresh.add(refresh_token);
+    return { access_token: credential, refresh_token,
+      expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, token_type: "bearer", user: provider.user };
+  };
   const call = (name: string, args: unknown) => {
     provider.calls.push({ name, args, isolated });
     if (provider.throws) throw new Error("synthetic-private-provider-error");
@@ -89,11 +97,20 @@ function client(options: Options, isolated: boolean) {
     async updateUser(args: unknown) {
       call("updateUser", args);
       if (!isolated || !local) throw new Error("password update attempted without isolated recovery identity");
-      return { data: { user: local }, error: provider.updateError ? { code: "weak_password", message: "synthetic-private-provider-error", status: 422 } : null };
+      return { data: { user: provider.updateError ? null : local }, error: provider.updateError };
     },
     async resend(args: unknown) { call("resend", args); return { data: {}, error: provider.error }; },
     async resetPasswordForEmail(...args: unknown[]) { call("resetPasswordForEmail", args); return { data: {}, error: provider.error }; },
-    async refreshSession() {
+    async refreshSession(args?: { refresh_token?: string }) {
+      if (isolated) {
+        // Provider rotation is the one-use authority: a consumed or revoked refresh token is refused.
+        call("refreshSession", args ?? {});
+        if (provider.error) return { data: { user: null, session: null }, error: provider.error };
+        const token = args?.refresh_token ?? "";
+        if (!provider.liveRefresh.has(token)) return { data: { user: null, session: null }, error: { code: "refresh_token_already_used", message: "synthetic-private-provider-error", status: 400 } };
+        provider.liveRefresh.delete(token); local = provider.user;
+        return { data: { user: provider.user, session: session() }, error: null };
+      }
       call("refreshSession", {});
       if (!provider.error && provider.ordinary) {
         local = provider.ordinary;
@@ -105,6 +122,7 @@ function client(options: Options, isolated: boolean) {
       provider.calls.push({ name: "signOut", args, isolated });
       if (provider.signOutThrows) throw new Error("synthetic-private-provider-error");
       local = null;
+      if ((args as { scope?: string } | undefined)?.scope === "global") provider.liveRefresh.clear();
       if (!isolated) { provider.ordinary = null; options.cookies?.setAll([{ name: sessionCookie, value: "", options: { ...options.cookieOptions, maxAge: 0 } }], {}); }
       return { error: null };
     },
@@ -135,9 +153,9 @@ export function installProviderFixture() {
 export function resetProviderFixture() {
   resetCookies(); resetProfiles();
   provider.user = { ...defaultUser }; provider.ordinary = null; provider.confirmationRequired = false;
-  provider.error = null; provider.verifyError = null; provider.throws = false; provider.signOutThrows = false; provider.updateError = false;
+  provider.error = null; provider.verifyError = null; provider.throws = false; provider.signOutThrows = false; provider.updateError = null;
   provider.calls.length = 0; provider.clientOptions.length = 0; provider.usedProofs.clear();
-  provider.rotations.length = 0; provider.readError = null;
+  provider.rotations.length = 0; provider.readError = null; provider.liveRefresh.clear();
   process.env.NEXT_PUBLIC_APP_URL = origin;
   process.env.NEXT_PUBLIC_SUPABASE_URL = "https://provider.example.test";
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "synthetic-public-key";
