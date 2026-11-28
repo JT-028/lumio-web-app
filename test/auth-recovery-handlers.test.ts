@@ -31,6 +31,7 @@ async function failure(response: Response, status: number, code: string) {
   assert.deepEqual(Object.keys(error).sort(), ["code", "details", "message"]);
   assert.equal(error.code, code);
   assert.doesNotMatch(JSON.stringify(result), /synthetic-private|access_token|refresh_token|token_hash|stack|provider-error/);
+  return error;
 }
 async function stage(purpose: "signup" | "recovery", hash = "proof".repeat(12)) {
   const path = purpose === "signup" ? "confirm" : "recovery";
@@ -203,12 +204,259 @@ test("replayed recovery proof cannot change a second password", async () => {
   assert.equal(provider.calls.some(c => c.name === "updateUser"), false);
 });
 
-test("failed password update consumes the staged proof and never retries automatically", async () => {
-  await stage("recovery"); provider.updateError = true;
-  const response = await post("reset-password", { password: "weak-fixture" });
-  assert.ok(response.status >= 400);
-  assert.equal(provider.calls.filter(c => c.name === "updateUser").length, 1);
-  assert.equal(cookieJar.some(c => c.name === "lumio_link"), false);
+// ARIA_RESET_RETRY_v1 Bug 1: a password Supabase rejects as a password keeps a sealed lumio_recovery state.
+const RECOVERY = "lumio_recovery";
+const jarValue = (name: string) => cookieJar.find(c => c.name === name)?.value;
+const putCookie = (name: string, value: string) => {
+  const index = cookieJar.findIndex(c => c.name === name);
+  if (index >= 0) cookieJar[index] = { name, value }; else cookieJar.push({ name, value });
+};
+const countCalls = (name: string) => provider.calls.filter(c => c.name === name).length;
+const isolatedRefreshes = () => provider.calls.filter(c => c.name === "refreshSession" && c.isolated).length;
+const rejection = (code: string, status = 422) => ({ code, message: "synthetic-private-provider-error", status });
+const reset = (password = "new-fixture-password") => post("reset-password", { password });
+async function linkState() {
+  const result = await body(await context());
+  return { authenticated: result.authenticated, link: result.link };
+}
+/** One rejected password from whichever proof is current; it must keep the state and make exactly one update. */
+async function keptFailure(code = "weak_password") {
+  provider.updateError = rejection(code);
+  const before = countCalls("updateUser");
+  const response = await reset("rejected-fixture");
+  const error = await failure(response, 400, "VALIDATION");
+  assert.equal(countCalls("updateUser") - before, 1, "one submission makes one update and no automatic retry");
+  assert.equal(response.headers.getSetCookie().some(line => line.startsWith("sb-")), false);
+  assert.ok(jarValue(RECOVERY), "the rejected password keeps a sealed recovery state");
+  assert.equal(jarValue("lumio_link"), undefined);
+  provider.updateError = null;
+  return { error, sealed: jarValue(RECOVERY)! };
+}
+
+test("a weak new password keeps a sealed recovery state and the retry succeeds without a new link", async () => {
+  await stage("recovery");
+  const { error } = await keptFailure("weak_password");
+  assert.deepEqual(error.details, { field: "password", reason: "weak_password" });
+  assert.equal(cookieJar.some(c => c.name.startsWith("sb-")), false);
+  assert.deepEqual(await linkState(), { authenticated: false, link: "recovery" });
+  const response = await reset();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await body(response), { status: "password_updated", next: "/login?notice=password_updated" });
+  assert.equal(countCalls("verifyOtp"), 1);
+  assert.equal(isolatedRefreshes(), 1);
+  assert.equal(countCalls("refreshSession"), 1);
+  const updates = provider.calls.filter(c => c.name === "updateUser");
+  assert.equal(updates.length, 2); assert.ok(updates.every(c => c.isolated));
+  assert.ok(provider.calls.some(c => c.name === "signOut" && (c.args as { scope: string }).scope === "global"));
+  assert.equal(jarValue(RECOVERY), undefined); assert.equal(jarValue("lumio_link"), undefined);
+});
+
+test("same_password names its reason, keeps the state, and the next password succeeds", async () => {
+  await stage("recovery");
+  const { error } = await keptFailure("same_password");
+  assert.deepEqual(error.details, { field: "password", reason: "same_password" });
+  assert.equal((await linkState()).link, "recovery");
+  assert.equal((await reset()).status, 200);
+  assert.equal(countCalls("verifyOtp"), 1); assert.equal(countCalls("updateUser"), 2);
+});
+
+test("validation_failed keeps the state with only the password field and no reason", async () => {
+  await stage("recovery");
+  const { error } = await keptFailure("validation_failed");
+  assert.deepEqual(error.details, { field: "password" });
+  assert.equal((await linkState()).link, "recovery");
+});
+
+for (const [label, updateError, status, code] of [
+  ["provider 500", rejection("unexpected_failure", 500), 503, "AUTH_UNAVAILABLE"],
+  ["rate limit 429", rejection("over_request_rate_limit", 429), 429, "RATE_LIMITED"],
+] as const) {
+  for (const proof of ["link", "kept state"] as const) {
+    test(`a terminal update failure (${label}) from the ${proof} clears the recovery state`, async () => {
+      await stage("recovery");
+      if (proof === "kept state") await keptFailure();
+      provider.updateError = { ...updateError };
+      const response = await reset();
+      await failure(response, status, code);
+      if (status === 429) assert.equal(response.headers.get("retry-after"), "60");
+      assert.equal(jarValue(RECOVERY), undefined); assert.equal(jarValue("lumio_link"), undefined);
+      provider.updateError = null;
+      assert.equal((await linkState()).link, "none");
+    });
+  }
+}
+
+test("a provider outage on the kept retry's refresh clears the recovery state", async () => {
+  await stage("recovery"); await keptFailure();
+  provider.error = { code: "unexpected_failure", message: "synthetic-private-provider-error", status: 503 };
+  const before = countCalls("updateUser");
+  await failure(await reset(), 503, "AUTH_UNAVAILABLE");
+  assert.equal(countCalls("updateUser"), before);
+  assert.equal(jarValue(RECOVERY), undefined);
+  provider.error = null;
+  assert.equal((await linkState()).link, "none");
+});
+
+test("an older sealed recovery value is single use", async () => {
+  await stage("recovery");
+  const first = (await keptFailure()).sealed;
+  const second = (await keptFailure()).sealed;
+  assert.notEqual(first, second, "every kept failure re-seals the rotated refresh token");
+  putCookie(RECOVERY, first); provider.calls.length = 0;
+  await failure(await reset(), 400, "LINK_INVALID");
+  assert.equal(countCalls("updateUser"), 0);
+  assert.equal(jarValue(RECOVERY), undefined);
+});
+
+test("after a successful reset the last kept value cannot set another password", async () => {
+  await stage("recovery");
+  const { sealed } = await keptFailure();
+  assert.equal((await reset()).status, 200);
+  await context(); putCookie(RECOVERY, sealed); provider.calls.length = 0;
+  await failure(await reset("another-fixture-password"), 400, "LINK_INVALID");
+  assert.equal(countCalls("updateUser"), 0);
+  assert.equal(jarValue(RECOVERY), undefined);
+});
+
+for (const [label, change] of [
+  ["user id", { id: "00000000-0000-4000-8000-000000000077" }],
+  ["email", { email: "someone-else@example.test" }],
+] as const) {
+  test(`a kept recovery state is bound to the verified identity: changed ${label}`, async () => {
+    await stage("recovery"); await keptFailure();
+    provider.user = { ...defaultUser, ...change };
+    const before = countCalls("updateUser");
+    await failure(await reset(), 400, "LINK_INVALID");
+    assert.equal(countCalls("updateUser"), before);
+    assert.equal(jarValue(RECOVERY), undefined);
+  });
+}
+
+test("the recovery window is fixed at 600 s from verification and never slides", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await stage("recovery");
+  await keptFailure();
+  t.mock.timers.tick(300_000);
+  const before = jarValue(RECOVERY);
+  await keptFailure();
+  assert.notEqual(jarValue(RECOVERY), before, "re-sealed with the new refresh token");
+  t.mock.timers.tick(299_000);
+  assert.equal((await linkState()).link, "recovery", "still inside the window at t0+599 s");
+  const sealed = jarValue(RECOVERY)!;
+  t.mock.timers.tick(2_000);
+  assert.notEqual((await linkState()).link, "recovery", "expired at t0+601 s despite the re-seal at t0+300 s");
+  putCookie(RECOVERY, sealed); provider.calls.length = 0;
+  await failure(await reset(), 400, "LINK_INVALID");
+  assert.equal(provider.calls.length, 0);
+  assert.equal(jarValue(RECOVERY), undefined);
+});
+
+test("a local empty or oversized password keeps the staged link and makes no provider call", async () => {
+  await stage("recovery");
+  for (const password of ["", "p".repeat(1025)]) {
+    const error = await failure(await reset(password), 400, "VALIDATION");
+    assert.deepEqual(error.details, { field: "password" });
+    assert.equal(provider.calls.length, 0);
+    assert.ok(jarValue("lumio_link"), "the staged link survives a local validation error");
+    assert.equal(jarValue(RECOVERY), undefined);
+  }
+  assert.equal((await reset()).status, 200);
+  assert.equal(countCalls("verifyOtp"), 1); assert.equal(countCalls("updateUser"), 1);
+});
+
+for (const operation of ["cancel", "sign-out"] as const) {
+  test(`${operation} clears a kept recovery state`, async () => {
+    await stage("recovery"); await keptFailure();
+    const response = operation === "cancel" ? await post("cancel") : await route("/api/sign-out", {});
+    assert.ok(response.status < 300);
+    assert.equal(jarValue(RECOVERY), undefined);
+    await context(); provider.calls.length = 0;
+    await failure(await reset(), 400, "LINK_INVALID");
+    assert.equal(provider.calls.length, 0);
+  });
+}
+
+test("a new recovery email link replaces a kept recovery state", async () => {
+  await stage("recovery"); await keptFailure();
+  provider.calls.length = 0;
+  const otherHash = await stage("recovery", "other".repeat(10));
+  assert.equal(jarValue(RECOVERY), undefined);
+  assert.equal((await linkState()).link, "recovery");
+  const response = await reset();
+  assert.equal(response.status, 200);
+  const verify = provider.calls.filter(c => c.name === "verifyOtp");
+  assert.equal(verify.length, 1); assert.equal((verify[0]?.args as { token_hash: string }).token_hash, otherHash);
+  assert.equal(isolatedRefreshes(), 0);
+});
+
+test("a kept recovery state never authenticates", async () => {
+  await stage("recovery"); await keptFailure();
+  await failure(await route("/api/me"), 401, "UNAUTHENTICATED");
+  assert.equal((await linkState()).authenticated, false);
+});
+
+test("a kept failure for another account leaves the ordinary signed-in session untouched", async () => {
+  await post("sign-in", { email: defaultUser.email, password: "fixture-password" });
+  await context();
+  provider.user = { ...defaultUser, id: "00000000-0000-4000-8000-000000000099", email: "recovered@example.test" };
+  await stage("recovery"); await keptFailure();
+  assert.equal(jarValue(sessionCookie), credential);
+  assert.ok(provider.calls.filter(c => c.name === "updateUser").every(c => c.isolated));
+  assert.equal(provider.calls.some(c => c.name === "setSession"), false);
+  assert.deepEqual(await linkState(), { authenticated: true, link: "recovery" });
+});
+
+test("a cross-origin retry is rejected before any provider call and leaves the kept state", async () => {
+  await stage("recovery");
+  const { sealed } = await keptFailure();
+  provider.calls.length = 0;
+  const response = await post("reset-password", { password: "new-fixture-password" }, { origin: "https://attacker.example.test" });
+  await failure(response, 403, "CSRF_REJECTED");
+  assert.equal(provider.calls.length, 0);
+  assert.equal(jarValue(RECOVERY), sealed);
+  assert.equal(response.headers.getSetCookie().some(line => line.startsWith(`${RECOVERY}=`)), false);
+});
+
+test("a tampered or wrong-kind lumio_recovery reads as invalid, is cleared, and never reaches the provider", async () => {
+  await stage("recovery");
+  const wrongKind = jarValue("lumio_link")!;
+  cookieJar.splice(cookieJar.findIndex(c => c.name === "lumio_link"), 1);
+  for (const value of ["tampered", wrongKind]) {
+    putCookie(RECOVERY, value);
+    assert.equal((await linkState()).link, "invalid");
+    assert.equal(jarValue(RECOVERY), undefined);
+    putCookie(RECOVERY, value); provider.calls.length = 0;
+    await failure(await reset(), 400, "LINK_INVALID");
+    assert.equal(provider.calls.length, 0);
+    assert.equal(jarValue(RECOVERY), undefined);
+  }
+});
+
+test("the refresh credential never appears in a body, header, Set-Cookie value or cookie", async () => {
+  const seen: string[] = [];
+  const record = async (response: Response) => {
+    seen.push(await response.clone().text());
+    for (const [name, value] of response.headers) seen.push(`${name}: ${value}`);
+    seen.push(...response.headers.getSetCookie());
+    return response;
+  };
+  await stage("recovery");
+  provider.updateError = rejection("weak_password");
+  await record(await reset("rejected-fixture"));
+  await record(await context());
+  provider.updateError = rejection("same_password");
+  await record(await reset("rejected-fixture"));
+  provider.updateError = null;
+  assert.equal((await record(await reset())).status, 200);
+  assert.equal(countCalls("updateUser"), 3);
+  seen.push(...cookieJar.map(c => `${c.name}=${c.value}`));
+  for (const entry of seen) assert.doesNotMatch(entry, new RegExp(refreshCredential));
+});
+
+test("a weak sign-up password reports the weak_password reason", async () => {
+  provider.error = rejection("weak_password");
+  const error = await failure(await post("sign-up", signup), 400, "VALIDATION");
+  assert.deepEqual(error.details, { field: "password", reason: "weak_password" });
 });
 
 test("recovery of another account never mutates the ordinary signed-in account", async () => {

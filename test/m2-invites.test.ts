@@ -13,6 +13,7 @@ let mailThrows: boolean;
 let deleteFails: boolean;
 let rpcFails: boolean;
 let seq: number;
+let expiresOverride: string | null;
 const mailCalls: { url: string; body: Record<string, unknown> }[] = [];
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -29,7 +30,7 @@ async function rpc(name: string, args: CappedArgs) {
   if (recent.length >= 10) return { data: { result: "rate_limited" }, error: null };
   const now = Date.now();
   const id = `20000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
-  const expires_at = new Date(now + 7 * DAY_MS).toISOString();
+  const expires_at = expiresOverride ?? new Date(now + 7 * DAY_MS).toISOString();
   rows.push({ id, parent_id: args.p_parent_id, invited_email: args.p_invited_email, invited_email_key: args.p_invited_email_key,
     token_hash: args.p_token_hash, state: "sent", created_at: new Date(now).toISOString(), expires_at });
   return { data: { result: "sent", id, invited_email: args.p_invited_email, expires_at, state: "sent" }, error: null };
@@ -73,7 +74,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 beforeEach(() => {
   rows.length = 0; mailCalls.length = 0;
-  signedIn = true; mailStatus = 200; mailThrows = false; deleteFails = false; rpcFails = false; seq = 0;
+  signedIn = true; mailStatus = 200; mailThrows = false; deleteFails = false; rpcFails = false; seq = 0; expiresOverride = null;
   profile = { id: parentId, role: "parent", first_name: "Ada", email: "parent@example.test" };
   process.env.NEXT_PUBLIC_APP_URL = "https://lumio.example.test";
   process.env.RESEND_API_KEY = "synthetic-not-a-real-key";
@@ -249,4 +250,47 @@ test("an https origin still sends in production, and the route refuses a bad ori
     await failure(await send(), 503, "AUTH_UNAVAILABLE");
   } finally { restore(); }
   assert.equal(rows.length, 1); assert.equal(mailCalls.length, 1);
+});
+
+// ARIA_RESET_RETRY_v1 Bug 2: the email shows the expiry in Philippine time; the API keeps the raw value.
+const expiryLine = (text: string) => text.split("\n").filter((line) => line.startsWith("It expires"));
+
+test("the invite email states the expiry in Philippine time while the 201 body keeps the raw value", async () => {
+  expiresOverride = "2026-12-05T17:43:45.345109+00:00";
+  const response = await send();
+  assert.equal(response.status, 201);
+  assert.equal((await response.json() as Row).expires_at, "2026-12-05T17:43:45.345109+00:00");
+  const text = String(mailCalls[0]?.body.text);
+  assert.deepEqual(expiryLine(text), ["It expires on Sunday, December 6, 2026, 1:43 AM Philippine time (UTC+8)."]);
+  assert.ok(text.includes("It expires on Sunday, December 6, 2026, 1:43 AM Philippine time (UTC+8)."));
+  assert.doesNotMatch(text, /\d{4}-\d{2}-\d{2}T/);
+  assert.match(text, /It lasts 7 days\./);
+});
+
+test("manilaExpiry formats in Asia/Manila whatever the server time zone", async () => {
+  const { manilaExpiry } = await import("../src/lib/resend.ts");
+  const previous = process.env.TZ;
+  try {
+    for (const zone of [previous, "America/New_York"]) {
+      if (zone === undefined) Reflect.deleteProperty(process.env, "TZ"); else process.env.TZ = zone;
+      assert.equal(manilaExpiry("2026-12-05T04:05:00Z"), "Saturday, December 5, 2026, 12:05 PM Philippine time (UTC+8)");
+      assert.equal(manilaExpiry("2026-12-05T16:00:00Z"), "Sunday, December 6, 2026, 12:00 AM Philippine time (UTC+8)");
+      assert.equal(manilaExpiry("2026-12-05T17:43:59.999Z"), "Sunday, December 6, 2026, 1:43 AM Philippine time (UTC+8)", "seconds are truncated");
+    }
+    assert.equal(manilaExpiry("not-a-date"), null);
+  } finally {
+    if (previous === undefined) Reflect.deleteProperty(process.env, "TZ"); else process.env.TZ = previous;
+  }
+});
+
+test("an unparseable expires_at drops only the expiry line and the send still succeeds", async () => {
+  expiresOverride = "not-a-date";
+  const response = await send();
+  assert.equal(response.status, 201);
+  assert.equal((await response.json() as Row).expires_at, "not-a-date");
+  assert.equal(rows.length, 1); assert.equal(mailCalls.length, 1);
+  const text = String(mailCalls[0]?.body.text);
+  assert.deepEqual(expiryLine(text), []);
+  assert.match(text, /It lasts 7 days\./);
+  assert.match(text, /You still cannot study until you accept/);
 });

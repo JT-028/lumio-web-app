@@ -43,7 +43,7 @@ export class AuthSession {
   }
   clearAuth() { for (const name of this.values.keys()) if (isAuthCookie(name)) this.clear(name); }
   clearPending() {
-    for (const kind of ["intent", "link", "oauth"] as const) this.clear(STATE[kind]);
+    for (const kind of ["intent", "link", "recovery", "oauth"] as const) this.clear(STATE[kind]);
     for (const name of this.values.keys()) if (isPkceCookie(name)) this.clear(name);
   }
   clearAll() { this.clearAuth(); this.clearPending(); this.clear(CSRF_COOKIE); }

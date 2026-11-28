@@ -10,6 +10,38 @@ export type ConnectMail = {
   expiresAt: string;
 };
 
+const MANILA = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Manila",
+  weekday: "long",
+  year: "numeric",
+  month: "long",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+
+// The Philippines has no daylight saving, so UTC+8 is always right. Built from parts so
+// ICU separator differences between Node versions cannot change the text. Seconds are
+// truncated, so the shown time is never later than the real expiry. Never throws.
+export function manilaExpiry(iso: string): string | null {
+  try {
+    const date = new Date(iso);
+    if (!Number.isFinite(date.getTime())) {
+      return null;
+    }
+    const parts = new Map(MANILA.formatToParts(date).map(part => [part.type, part.value]));
+    const pick = ["weekday", "month", "day", "year", "hour", "minute", "dayPeriod"].map(type => parts.get(type as Intl.DateTimeFormatPartTypes));
+    if (pick.some(value => !value)) {
+      return null;
+    }
+    const [weekday, month, day, year, hour, minute, dayPeriod] = pick;
+    return `${weekday}, ${month} ${day}, ${year}, ${hour}:${minute} ${dayPeriod} Philippine time (UTC+8)`;
+  } catch {
+    return null;
+  }
+}
+
 export function isResendConfigured(): boolean {
   return resendConfig() !== null;
 }
@@ -25,10 +57,11 @@ export async function sendConnectMail(mail: ConnectMail): Promise<void> {
     );
   }
 
+  const expires = manilaExpiry(mail.expiresAt);
   const text = [
     `${mail.parentFirstName} sent you a Lumio connect link.`,
     "It lasts 7 days.",
-    `It expires at ${mail.expiresAt}.`,
+    ...(expires ? [`It expires on ${expires}.`] : []),
     "You still cannot study until you accept.",
     "",
     mail.connectUrl,

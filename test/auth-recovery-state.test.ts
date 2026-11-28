@@ -6,9 +6,10 @@ let openState: typeof import("../src/lib/auth-state.ts").openState;
 let TTL: typeof import("../src/lib/auth-state.ts").TTL;
 let STATE: typeof import("../src/lib/auth-state.ts").STATE;
 let AuthSession: typeof import("../src/lib/auth-session.ts").AuthSession;
+let isAuthCookie: typeof import("../src/lib/auth-session.ts").isAuthCookie;
 before(async () => {
   ({ sealState, openState, TTL, STATE } = await import("../src/lib/auth-state.ts"));
-  ({ AuthSession } = await import("../src/lib/auth-session.ts"));
+  ({ AuthSession, isAuthCookie } = await import("../src/lib/auth-session.ts"));
 });
 const origin = "https://lumio.example.test";
 beforeEach(() => {
@@ -102,4 +103,61 @@ test("cancel cleanup preserves an unrelated ordinary session while removing pend
   session.clearPending();
   assert.equal(session.get("sb-project-auth-token"), "ordinary");
   for (const name of [STATE.intent, STATE.link, STATE.oauth, "sb-project-auth-token-code-verifier"]) assert.equal(session.get(name), undefined);
+});
+
+// ARIA_RESET_RETRY_v1: the sealed lumio_recovery state carries only the refresh token for a password retry.
+const recovery = { user_id: "00000000-0000-4000-8000-000000000001", email: "ada@example.test", refresh_token: "synthetic-refresh-token-1" };
+
+test("recovery state round-trips only for its kind, hides its token, and fails closed on tampering", () => {
+  assert.equal(STATE.recovery, "lumio_recovery");
+  assert.equal(TTL.recovery, 600);
+  const sealed = sealState("recovery", recovery);
+  assert.deepEqual(openState("recovery", sealed), recovery);
+  assert.equal(openState("link", sealed), null);
+  assert.doesNotMatch(sealed, /synthetic-refresh|ada@example|refresh_token/);
+  const bytes = Buffer.from(sealed, "base64url"); bytes[30] = bytes[30]! ^ 1;
+  assert.equal(openState("recovery", bytes.toString("base64url")), null);
+});
+
+test("recovery expires 600 s after sealing, and a re-seal with the previous value keeps that expiry", () => {
+  const start = Date.now();
+  const now = mock.method(Date, "now", () => start);
+  const sealed = sealState("recovery", recovery);
+  now.mock.mockImplementation(() => start + 300 * 1000);
+  const resealed = sealState("recovery", { ...recovery, refresh_token: "synthetic-refresh-token-2" }, sealed);
+  assert.equal(openState("recovery", resealed)?.refresh_token, "synthetic-refresh-token-2");
+  now.mock.mockImplementation(() => start + 599 * 1000);
+  assert.notEqual(openState("recovery", sealed), null);
+  assert.notEqual(openState("recovery", resealed), null);
+  now.mock.mockImplementation(() => start + 600 * 1000);
+  assert.equal(openState("recovery", sealed), null);
+  assert.equal(openState("recovery", resealed), null, "the re-seal does not slide the window");
+});
+
+for (const [label, payload] of [
+  ["an extra key", { ...recovery, access_token: "synthetic-access" }],
+  ["a missing refresh token", { user_id: recovery.user_id, email: recovery.email }],
+  ["a malformed user id", { ...recovery, user_id: "not-a-uuid" }],
+  ["a non-normalized email", { ...recovery, email: "Ada@Example.test" }],
+  ["an over-long email", { ...recovery, email: `${"a".repeat(250)}@example.test` }],
+  ["a short refresh token", { ...recovery, refresh_token: "short" }],
+  ["a refresh token outside the pattern", { ...recovery, refresh_token: "synthetic refresh/token" }],
+  ["an over-long refresh token", { ...recovery, refresh_token: "r".repeat(513) }],
+] as const) {
+  test(`recovery state refuses ${label}`, () => {
+    assert.throws(() => sealState("recovery", payload as never));
+  });
+}
+
+test("cancel and full cleanup clear lumio_recovery, which is never an auth session cookie", () => {
+  assert.equal(isAuthCookie(STATE.recovery), false);
+  for (const cleanup of ["clearPending", "clearAll"] as const) {
+    const session = new AuthSession(new Request(origin, { headers: { cookie:
+      `sb-project-auth-token=ordinary; ${STATE.recovery}=${sealState("recovery", recovery)}` } }));
+    session[cleanup]();
+    assert.equal(session.get(STATE.recovery), undefined, cleanup);
+    const line = session.apply(new Response(null)).headers.getSetCookie().find(value => value.startsWith(`${STATE.recovery}=`));
+    assert.ok(line, `${cleanup} expires the cookie`); assert.match(line, /Max-Age=0/i);
+    if (cleanup === "clearPending") assert.equal(session.get("sb-project-auth-token"), "ordinary");
+  }
 });
